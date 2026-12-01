@@ -14,6 +14,20 @@ export function png(a){
  while(p+12<=a.length){const n=d.getUint32(p),t=d.getUint32(p+4);if(n>a.length-p-12)fail('PNG truncado');if(crc32(a.subarray(p+4,p+8+n))!==d.getUint32(p+8+n))fail('CRC PNG incorrecto');if(t===0x49444154)idat=true;p+=12+n;if(t===0x49454e44){end=n===0&&p===a.length;break}}
  if(!idat||!end)fail('PNG incompleto');return {w,h};
 }
+export function webp(a){
+ const d=new DataView(a.buffer,a.byteOffset,a.byteLength),tag=p=>String.fromCharCode(...a.subarray(p,p+4));
+ if(a.length<30||tag(0)!=='RIFF'||tag(8)!=='WEBP'||d.getUint32(4,true)!==a.length-8)fail('WebP inválido');
+ let p=12,w=0,h=0,frame=false;
+ while(p+8<=a.length){const t=tag(p),n=d.getUint32(p+4,true),s=p+8;if(n>a.length-s||s+n+(n%2)>a.length)fail('WebP truncado');
+ if(t==='ANIM'||t==='ANMF')fail('WebP animado no admitido');
+ if(t==='VP8X'){if(n!==10||a[s]&2)fail('WebP extendido inválido');w=1+a[s+4]+256*a[s+5]+65536*a[s+6];h=1+a[s+7]+256*a[s+8]+65536*a[s+9]}
+ if(t==='VP8 '){if(n<10||a[s+3]!==157||a[s+4]!==1||a[s+5]!==42)fail('VP8 inválido');const x=d.getUint16(s+6,true)&16383,y=d.getUint16(s+8,true)&16383;if(w&&(w!==x||h!==y))fail('Dimensiones WebP inconsistentes');w=x;h=y;frame=true}
+ if(t==='VP8L'){if(n<5||a[s]!==47)fail('VP8L inválido');const b=d.getUint32(s+1,true),x=1+(b&16383),y=1+((b>>>14)&16383);if(w&&(w!==x||h!==y))fail('Dimensiones WebP inconsistentes');w=x;h=y;frame=true}
+ p=s+n+(n%2)}
+ if(p!==a.length||!frame||!w||!h||w*h>50000000)fail('WebP incompleto');return {w,h};
+}
+export function imageInfo(a,name){if(/\.png$/i.test(name))return {...png(a),ext:'png'};if(/\.webp$/i.test(name))return {...webp(a),ext:'webp'};fail('Formato no admitido')}
+export async function retryNetwork(fn,report=()=>{},wait=ms=>new Promise(r=>setTimeout(r,ms))){for(let i=0;;i++){try{return await fn()}catch(e){if(i>=3||!e.retryable)throw e;report('Reintento de red '+(i+1)+' de 3');await wait(500*2**i)}}}
 export async function unzip(a){
  if(a.length>100*1024*1024||a.length<22)fail('ZIP fuera de límites');
  const d=new DataView(a.buffer,a.byteOffset,a.byteLength),u=p=>d.getUint16(p,true),v=p=>d.getUint32(p,true);
@@ -27,12 +41,12 @@ export async function unzip(a){
  if(name.includes('\\')||name.startsWith('/')||name.split('/').includes('..')||name.includes('\0'))fail('Ruta ZIP insegura');
  if(name.endsWith('/')||name.startsWith('__MACOSX/')||name.endsWith('/.DS_Store'))continue;
  if(seen.has(name))fail('Entrada ZIP duplicada');seen.add(name);
- if(!/\.png$/i.test(name))fail('Archivo no PNG: '+name);
+ if(!/\.(png|webp)$/i.test(name))fail('Archivo no PNG/WebP: '+name);
  total+=size;if(flags&1||![0,8].includes(method)||size>20*1024*1024||total>100*1024*1024||offset+30>e||v(offset)!==0x04034b50)fail('Entrada ZIP no compatible');
  const start=offset+30+u(offset+26)+u(offset+28);if(start+compressed>e)fail('ZIP truncado');
  let bytes=a.slice(start,start+compressed);
  if(method===8){const reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();const chunks=[];let length=0;try{while(true){const {done,value}=await reader.read();if(done)break;length+=value.length;if(length>size)fail('Expansión ZIP excesiva');chunks.push(value)}}finally{await reader.cancel()}bytes=new Uint8Array(length);let at=0;for(const c of chunks){bytes.set(c,at);at+=c.length}}
- if(crc32(bytes)!==crc)fail('CRC ZIP incorrecto');if(bytes.length!==size)fail('Tamaño ZIP incorrecto');const dimensions=png(bytes);out.push({name,bytes,...dimensions,sha256:await hash(bytes)});
+ if(crc32(bytes)!==crc)fail('CRC ZIP incorrecto');if(bytes.length!==size)fail('Tamaño ZIP incorrecto');const dimensions=imageInfo(bytes,name);out.push({name,bytes,...dimensions,sha256:await hash(bytes)});
  }if(p!==e)fail('Directorio ZIP inconsistente');return out;
 }
 export function validate(id,n,files){
@@ -43,12 +57,12 @@ const b64=a=>{let s='';for(let i=0;i<a.length;i+=16384)s+=String.fromCharCode(..
 const un64=s=>Uint8Array.from(atob(s.replace(/\s/g,'')),c=>c.charCodeAt(0));
 export async function upload({id,n,files,token,report=()=>{},request=fetch}){
  validate(id,n,files);if(!token.trim())fail('Token requerido');
- const api=async(path,method='GET',body)=>{const res=await request(ROOT+path,{method,redirect:'error',cache:'no-store',credentials:'omit',headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});if(!res.ok)fail('GitHub HTTP '+res.status+' en '+path);return res.json()};
+ const api=async(path,method='GET',body)=>{const operation=async()=>{let res;try{res=await request(ROOT+path,{method,redirect:'error',cache:'no-store',credentials:'omit',headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});}catch(e){throw Object.assign(new Error('Error de red en '+path),{retryable:true})}if(!res.ok)throw Object.assign(new Error('GitHub HTTP '+res.status+' en '+path),{retryable:[408,429,500,502,503,504].includes(res.status)});try{return await res.json()}catch(e){throw Object.assign(new Error('Respuesta incompleta en '+path),{retryable:true})}};return method==='GET'||(method==='POST'&&path==='/git/blobs')?retryNetwork(operation,report):operation()};
  const ref='/git/ref/heads/'+BRANCH,head=(await api(ref)).object.sha,base=(await api('/git/commits/'+head)).tree.sha;
  const prefix='docs/pruebas-transferencia/cargador/'+id+'/';
  const existing=await api('/git/trees/'+base+'?recursive=1');if(existing.truncated)fail('Árbol truncado: no se puede comprobar destino');if(existing.tree.some(x=>x.path===prefix.slice(0,-1)||x.path.startsWith(prefix)))fail('El destino ya existe; no se sobrescribe');
  const tree=[],manifest=[];
- for(const f of files){const digest=await hash(f.bytes);if(digest!==f.sha256)fail('Archivo alterado: '+f.name);png(f.bytes);const path=prefix+f.role+'.png';const blob=await api('/git/blobs','POST',{content:b64(f.bytes),encoding:'base64'});const copy=await api('/git/blobs/'+blob.sha);if(copy.encoding!=='base64')fail('Respuesta binaria inválida');const bytes=un64(copy.content);if(bytes.length!==f.bytes.length||await hash(bytes)!==digest)fail('Integridad remota incorrecta');tree.push({path,mode:'100644',type:'blob',sha:blob.sha});manifest.push({path,original:f.name,bytes:bytes.length,sha256:digest});report('Verificado: '+f.role)}
+ let completed=0;for(const f of files){report('Procesando '+(completed+1)+'/'+files.length+': '+f.role);const digest=await hash(f.bytes);if(digest!==f.sha256)fail('Archivo alterado: '+f.name);const {ext}=imageInfo(f.bytes,f.name);const path=prefix+f.role+'.'+ext;const blob=await api('/git/blobs','POST',{content:b64(f.bytes),encoding:'base64'});const copy=await api('/git/blobs/'+blob.sha);if(copy.encoding!=='base64')fail('Respuesta binaria inválida');const bytes=un64(copy.content);if(bytes.length!==f.bytes.length||await hash(bytes)!==digest)fail('Integridad remota incorrecta');tree.push({path,mode:'100644',type:'blob',sha:blob.sha});manifest.push({path,original:f.name,bytes:bytes.length,sha256:digest});completed++;report('Verificado: '+f.role+' ('+completed+'/'+files.length+')')}
  const manifestPath=prefix+'imagenes.json';if(existing.tree.some(x=>x.path===manifestPath))fail('Manifiesto existente');
  tree.push({path:manifestPath,mode:'100644',type:'blob',content:JSON.stringify({id,files:manifest},null,2)+'\n'});
  const t=await api('/git/trees','POST',{base_tree:base,tree});const checked=await api('/git/trees/'+t.sha+'?recursive=1');if(checked.truncated||tree.filter(x=>x.sha).some(x=>!checked.tree.some(y=>y.path===x.path&&y.sha===x.sha)))fail('Árbol candidato incorrecto');const c=await api('/git/commits','POST',{message:'BVI: imágenes aprobadas '+id,tree:t.sha,parents:[head]});
