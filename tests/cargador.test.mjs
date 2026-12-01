@@ -1,0 +1,4 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import {validId,roles,validate,png,hash,unzip,upload} from '../core.mjs';
+test('validación de roles y rutas',()=>{assert.equal(validId('../x'),false);assert.equal(roles(4).length,9);assert.throws(()=>validate('x',1,[]));validate('x',1,roles(1).map(role=>({role})));assert.throws(()=>png(new Uint8Array(50)))});
+test('hash y ZIP inválido',async()=>{assert.equal(await hash(new TextEncoder().encode('abc')),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');await assert.rejects(unzip(new Uint8Array(22)))});
+test('no sobrescribe destino existente',async()=>{let calls=0;const request=async()=>({ok:true,json:async()=>[++calls===1?{object:{sha:'head'}}:calls===2?{tree:{sha:'tree'}}:{tree:[{path:'static/images/estudios/x/banner.png'}]}][0]});await assert.rejects(upload({id:'x',n:1,files:roles(1).map(role=>({role})),token:'fake',request}),/ya existe/);assert.equal(calls,3)});
