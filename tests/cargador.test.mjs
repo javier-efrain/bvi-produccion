@@ -16,3 +16,31 @@ test('transferencia simulada completa y fallo sin actualizar rama',async()=>{for
 import {webp,retryNetwork} from '../core.mjs';
 test('WebP estático y ZIP conserva bytes',async()=>{const b=Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAUAmJaQAA3AA/v89WAAAAA==','base64');b.writeUInt32LE(b.length-8,4);const n=b.readUInt32LE(16);const a=b.subarray(0,20+n+(n%2));a.writeUInt32LE(a.length-8,4);assert.deepEqual(webp(a),{w:1,h:1});const [f]=await unzip(zip('banner.webp',a));assert.equal(f.ext,'webp');assert.equal(f.sha256,await hash(a));assert.throws(()=>webp(a.subarray(0,-1)))});
 test('reintenta fallos transitorios y no permanentes',async()=>{let n=0;assert.equal(await retryNetwork(async()=>{if(++n<3)throw Object.assign(Error('red'),{retryable:true});return 42},()=>{},async()=>{}),42);assert.equal(n,3);n=0;await assert.rejects(retryNetwork(async()=>{n++;throw Error('permanente')},()=>{},async()=>{}));assert.equal(n,1)});
+
+test('entrega parcial: ZIP WebP individual, roles discontinuos y rechazos',async()=>{
+ const b=Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAUAmJaQAA3AA/v89WAAAAA==','base64');
+ const n=b.readUInt32LE(16),a=b.subarray(0,20+n+(n%2));a.writeUInt32LE(a.length-8,4);
+ const [f]=await unzip(zip('rve-03.webp',a));f.role='rve-03';
+ validate('lote-1',0,[f],true);
+ validate('lote-2',0,[f,{...f,role:'banner',name:'banner.webp'}],true);
+ assert.throws(()=>validate('lote-1',0,[],true));
+ assert.throws(()=>validate('lote-1',0,[f,f],true));
+ assert.throws(()=>validate('lote-1',0,[{...f,role:'rve-41'}],true));
+ assert.throws(()=>validate('lote-1',0,[{...f,ext:'png',name:'rve-03.png'}],true));
+ assert.throws(()=>validate('lote-1',3,[f]));
+ let head='head',tree=[],blobs=new Map(),patches=0;
+ const request=async(url,opts)=>{const p=url.split('/repos/javier-efrain/biblia-visual-interactiva')[1],body=opts.body?JSON.parse(opts.body):null;let result;
+ if(p==='/git/ref/heads/infra/produccion-bvi')result={object:{sha:head}};
+ else if(p==='/git/commits/head')result={tree:{sha:'base'}};
+ else if(p==='/git/trees/base?recursive=1')result={tree:[]};
+ else if(p==='/git/blobs'&&opts.method==='POST'){blobs.set('blob',body.content);result={sha:'blob'}}
+ else if(p==='/git/blobs/blob')result={encoding:'base64',content:blobs.get('blob')};
+ else if(p==='/git/trees'){tree=body.tree;result={sha:'candidate'}}
+ else if(p==='/git/trees/candidate?recursive=1')result={tree};
+ else if(p==='/git/commits')result={sha:'commit'};
+ else if(p==='/git/refs/heads/infra/produccion-bvi'){assert.equal(body.force,false);patches++;head=body.sha;result={}}
+ else throw Error(p);return {ok:true,json:async()=>result}};
+ const result=await upload({id:'lote-1',n:0,files:[f],partial:true,token:'fake',request});
+ assert.equal(patches,1);assert.equal(result.manifest.length,1);assert.equal(result.manifest[0].sha256,f.sha256);
+ assert.equal(result.manifest[0].path,'docs/pruebas-transferencia/cargador/lote-1/rve-03.webp');
+});
