@@ -49,20 +49,21 @@ export async function unzip(a){
  if(crc32(bytes)!==crc)fail('CRC ZIP incorrecto');if(bytes.length!==size)fail('Tamaño ZIP incorrecto');const dimensions=imageInfo(bytes,name);out.push({name,bytes,...dimensions,sha256:await hash(bytes)});
  }if(p!==e)fail('Directorio ZIP inconsistente');return out;
 }
-export function validate(id,n,files){
+export function validate(id,n,files,partial=false){
+ if(partial){const names=files.map(f=>f.role);if(!validId(id)||!names.length||names.length>45||new Set(names).size!==names.length||names.some(k=>!roles(40).includes(k))||files.some(f=>f.ext!=='webp'||! /\.webp$/i.test(f.name)))fail('Entrega parcial inválida');return;}
  if(!validId(id)||!Number.isInteger(n)||n<1||n>40)fail('Identificador o cantidad RVE inválidos');
  const expected=roles(n),names=files.map(f=>f.role);if(names.length!==expected.length||new Set(names).size!==names.length||expected.some(k=>!names.includes(k)))fail('Asignación incompleta o duplicada');
 }
 const b64=a=>{let s='';for(let i=0;i<a.length;i+=16384)s+=String.fromCharCode(...a.subarray(i,i+16384));return btoa(s)};
 const un64=s=>Uint8Array.from(atob(s.replace(/\s/g,'')),c=>c.charCodeAt(0));
-export async function upload({id,n,files,token,report=()=>{},request=fetch}){
- validate(id,n,files);if(!token.trim())fail('Token requerido');
+export async function upload({id,n,files,token,partial=false,report=()=>{},request=fetch}){
+ validate(id,n,files,partial);if(!token.trim())fail('Token requerido');
  const api=async(path,method='GET',body)=>{const operation=async()=>{let res;try{res=await request(ROOT+path,{method,redirect:'error',cache:'no-store',credentials:'omit',headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});}catch(e){throw Object.assign(new Error('Error de red en '+path),{retryable:true})}if(!res.ok)throw Object.assign(new Error('GitHub HTTP '+res.status+' en '+path),{retryable:[408,429,500,502,503,504].includes(res.status)});try{return await res.json()}catch(e){throw Object.assign(new Error('Respuesta incompleta en '+path),{retryable:true})}};return method==='GET'||(method==='POST'&&path==='/git/blobs')?retryNetwork(operation,report):operation()};
  const ref='/git/ref/heads/'+BRANCH,head=(await api(ref)).object.sha,base=(await api('/git/commits/'+head)).tree.sha;
  const prefix='docs/pruebas-transferencia/cargador/'+id+'/';
  const existing=await api('/git/trees/'+base+'?recursive=1');if(existing.truncated)fail('Árbol truncado: no se puede comprobar destino');if(existing.tree.some(x=>x.path===prefix.slice(0,-1)||x.path.startsWith(prefix)))fail('El destino ya existe; no se sobrescribe');
  const tree=[],manifest=[];
- let completed=0;for(const f of files){report('Procesando '+(completed+1)+'/'+files.length+': '+f.role);const digest=await hash(f.bytes);if(digest!==f.sha256)fail('Archivo alterado: '+f.name);const {ext}=imageInfo(f.bytes,f.name);const path=prefix+f.role+'.'+ext;const blob=await api('/git/blobs','POST',{content:b64(f.bytes),encoding:'base64'});const copy=await api('/git/blobs/'+blob.sha);if(copy.encoding!=='base64')fail('Respuesta binaria inválida');const bytes=un64(copy.content);if(bytes.length!==f.bytes.length||await hash(bytes)!==digest)fail('Integridad remota incorrecta');tree.push({path,mode:'100644',type:'blob',sha:blob.sha});manifest.push({path,original:f.name,bytes:bytes.length,sha256:digest});completed++;report('Verificado: '+f.role+' ('+completed+'/'+files.length+')')}
+ let completed=0;for(const f of files){report('Procesando '+(completed+1)+'/'+files.length+': '+f.role);const digest=await hash(f.bytes);if(digest!==f.sha256)fail('Archivo alterado: '+f.name);const {ext}=imageInfo(f.bytes,f.name);if(partial&&ext!=='webp')fail('Entrega parcial requiere WebP');const path=prefix+f.role+'.'+ext;const blob=await api('/git/blobs','POST',{content:b64(f.bytes),encoding:'base64'});const copy=await api('/git/blobs/'+blob.sha);if(copy.encoding!=='base64')fail('Respuesta binaria inválida');const bytes=un64(copy.content);if(bytes.length!==f.bytes.length||await hash(bytes)!==digest)fail('Integridad remota incorrecta');tree.push({path,mode:'100644',type:'blob',sha:blob.sha});manifest.push({path,original:f.name,bytes:bytes.length,sha256:digest});completed++;report('Verificado: '+f.role+' ('+completed+'/'+files.length+')')}
  const manifestPath=prefix+'imagenes.json';if(existing.tree.some(x=>x.path===manifestPath))fail('Manifiesto existente');
  tree.push({path:manifestPath,mode:'100644',type:'blob',content:JSON.stringify({id,files:manifest},null,2)+'\n'});
  const t=await api('/git/trees','POST',{base_tree:base,tree});const checked=await api('/git/trees/'+t.sha+'?recursive=1');if(checked.truncated||tree.filter(x=>x.sha).some(x=>!checked.tree.some(y=>y.path===x.path&&y.sha===x.sha)))fail('Árbol candidato incorrecto');const c=await api('/git/commits','POST',{message:'BVI: imágenes aprobadas '+id,tree:t.sha,parents:[head]});
